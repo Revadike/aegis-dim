@@ -2,7 +2,7 @@
 // @name         DIM Aegis Overlay
 // @namespace    Revadike
 // @author       Revadike
-// @version      1.4.2
+// @version      1.5.0
 // @description  Overlays Aegis weapon tier list data on DIM item popups
 // @match        https://app.destinyitemmanager.com/*
 // @match        https://beta.destinyitemmanager.com/*
@@ -14,6 +14,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
 // @grant        GM_info
+// @grant        GM_registerMenuCommand
 // @connect      docs.google.com
 // @run-at       document-idle
 // ==/UserScript==
@@ -38,17 +39,37 @@
   const ARCHETYPES_TAB = 'Archetypes';
 
   const ENERGY_TYPES = ['Kinetic', 'Stasis', 'Solar', 'Arc', 'Void', 'Strand'];
+  const ENERGY_TYPES_LC = ENERGY_TYPES.map((e) => e.toLowerCase());
 
   const logError = (context, error) => {
     console.error(`[DIM Aegis] ${context}`, error);
   };
 
-  // Invalidate cached sheet data when script version changes
-  if (GM_getValue('aegis_version', null) !== SCRIPT_VERSION) {
+  /**
+   * When the popup's element/frame clearly differs from the only version the
+   * sheet ranks (re-issues such as the Micro-Missile High Albedo, Chrysura Melo,
+   * Spare Rations), hide that version's rank/notes/perks instead of showing another
+   * weapon's data. Toggle from the userscript menu.
+   */
+  const hideMismatchedVersions = () => GM_getValue('aegis_hide_mismatched', true) !== false;
+
+  const warnedOnce = new Set();
+  const warnOnce = (key, ...args) => {
+    if (warnedOnce.has(key)) return;
+    warnedOnce.add(key);
+    console.warn('[DIM Aegis]', ...args);
+  };
+
+  const clearSheetCache = () => {
     for (const tab of [...ALL_TABS, ARCHETYPES_TAB]) {
       GM_setValue(`aegis_data_${tab}`, null);
       GM_setValue(`aegis_ts_${tab}`, 0);
     }
+  };
+
+  // Invalidate cached sheet data when script version changes
+  if (GM_getValue('aegis_version', null) !== SCRIPT_VERSION) {
+    clearSheetCache();
     GM_setValue('aegis_version', SCRIPT_VERSION);
   }
 
@@ -174,6 +195,13 @@
       flex-shrink: 0;
       white-space: nowrap;
     }
+    .aegis-version-note {
+      color: var(--theme-text-secondary, #aaa);
+      font-size: 10px;
+      font-style: italic;
+      line-height: 1.4;
+      margin: 0 0 3px;
+    }
     .aegis-highlight {
       color: var(--theme-accent-primary, #e8a534);
     }
@@ -241,18 +269,143 @@
   const memCache = new Map();
   const pendingSheets = new Map();
 
-  const buildIdx = (rows) =>
-    Object.fromEntries((rows[0] ?? []).map((col, i) => [col, i]));
+  // ---------------------------------------------------------------------------
+  // Column resolution
+  //
+  // Sheet tabs are not perfectly consistent (e.g. "Perk 1" vs "PERKS Perk 1",
+  // stray whitespace/newlines in headers, an element column that is missing or
+  // renamed). All column access goes through the helpers below, which match
+  // headers case/whitespace-insensitively and can detect the element column by
+  // its *contents* when the header can't be found.
+  // ---------------------------------------------------------------------------
+
+  const normHeader = (s) => (s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+  /** Split an element cell like "Solar / Arc" into lowercase tokens. */
+  const energyTokens = (s) =>
+    (s ?? '').toLowerCase().split(/[/,&+\n]+|\band\b/).map((t) => t.trim()).filter(Boolean);
+
+  const hasEnergyValue = (s) => energyTokens(s).some((t) => ENERGY_TYPES_LC.includes(t));
+
+  /**
+   * Does a sheet's element cell include the given element? Blank/unknown sheet
+   * values never match (previously '' === '' matched, which made every weapon in
+   * a tab without element data look like it shared an element with #1).
+   */
+  const energyMatches = (sheetValue, energy) => {
+    const e = (energy ?? '').toLowerCase().trim();
+    return !!e && energyTokens(sheetValue).includes(e);
+  };
+
+  // Most tabs use "Energy"; the Pulses tab uses "INFO Energy" (which is why the element
+  // came back blank for every pulse rifle before 1.5.0).
+  const ENERGY_HEADERS = ['Energy', 'INFO Energy', 'Element', 'Energy Type', 'Damage Type', 'Dmg Type'];
+  const MASTERWORK_HEADER_RE = /(^|[^a-z])(masterworks?|mastework|mw)([^a-z]|$)/;
+
+  const ENERGY_COL = Symbol('energyCol');
+  const MW_COL = Symbol('masterworkCol');
+  const idxCache = new WeakMap();
+
+  const colIndex = (idx, ...names) => {
+    for (const n of names) {
+      if (typeof idx[n] === 'number') return idx[n];
+      const k = normHeader(n);
+      if (typeof idx[k] === 'number') return idx[k];
+    }
+    return undefined;
+  };
+
+  /** Value of the first of `keys` that exists as a column, trimmed ('' if none). */
+  const getCol = (row, idx, ...keys) => {
+    const i = colIndex(idx, ...keys);
+    return i === undefined ? '' : (row[i] ?? '').trim();
+  };
+
+  const findMasterworkCol = (idx) => {
+    const keys = Object.keys(idx).filter((k) => k === normHeader(k) && MASTERWORK_HEADER_RE.test(k));
+    if (!keys.length) return undefined;
+    keys.sort((a, b) => a.length - b.length);
+    return idx[keys[0]];
+  };
+
+  const detectEnergyCol = (rows, idx) => {
+    const ni = colIndex(idx, 'Name');
+    const data = rows.slice(1).filter((r) => ni === undefined || (r[ni] ?? '').trim());
+    if (!data.length) return undefined;
+    const coverage = (c) => data.filter((r) => hasEnergyValue(r[c])).length / data.length;
+
+    const byHeader = colIndex(idx, ...ENERGY_HEADERS);
+    if (byHeader !== undefined && coverage(byHeader) >= 0.5) return byHeader;
+
+    // Header missing/renamed/empty: find the column whose contents are elements.
+    let best, bestCov = 0;
+    const width = rows.slice(0, 50).reduce((m, r) => Math.max(m, r.length), 0);
+    for (let c = 0; c < width; c++) {
+      if (c === ni) continue;
+      const cov = coverage(c);
+      if (cov > bestCov) { best = c; bestCov = cov; }
+    }
+    return bestCov >= 0.5 ? best : byHeader;
+  };
+
+  /**
+   * Build (and memoize) a header -> column index map for a sheet. Exact headers
+   * are kept for backward compatibility; normalized (lowercase, collapsed
+   * whitespace) headers are added alongside. Element and masterwork columns are
+   * resolved once and stored under symbol keys.
+   */
+  const buildIdx = (rows) => {
+    if (!rows) return {};
+    const cached = idxCache.get(rows);
+    if (cached) return cached;
+
+    const header = rows[0] ?? [];
+    const idx = {};
+    header.forEach((col, i) => { idx[col] = i; });
+    header.forEach((col, i) => {
+      const k = normHeader(col);
+      if (k && typeof idx[k] !== 'number') idx[k] = i;
+    });
+    idx[MW_COL] = findMasterworkCol(idx);
+    idx[ENERGY_COL] = detectEnergyCol(rows, idx);
+    idxCache.set(rows, idx);
+    return idx;
+  };
 
   const normName = (s) =>
-    (s ?? '').split('\n')[0].trim().toLowerCase();
+    (s ?? '').split('\n')[0].replace(/[\u2018\u2019\u00b4`]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
 
   const canonicalWeaponKey = (name) =>
     normName(stripEdition((name ?? '').split('\n')[0].trim()));
 
-  /** Strip edition suffixes like "(Adept)" or "(Timelost)" from a weapon name. */
+  /**
+   * The sheet lists some weapons several times as separate entries, with the
+   * variant on a second line of the Name cell ("Forbearance\nBRAVE version",
+   * "Wilderflight\nRotN version", "Chattering Bone\nPantheon version"). They have
+   * different ranks, tiers, sources, perks and notes, so they must stay separate.
+   * Returns "BRAVE version" / "RotN version" / '' for the plain entry.
+   */
+  const versionLabel = (name) =>
+    (name ?? '').split('\n').slice(1).map((l) => l.trim()).filter(Boolean).join(' ');
+
+  /** Short tag for display: "BRAVE version" -> "BRAVE". */
+  const versionTag = (name) =>
+    versionLabel(name).replace(/\s*\bversion\b\s*/i, ' ').replace(/\s+/g, ' ').trim();
+
+  /** Identity of one sheet entry: base name + variant. */
+  const variantKey = (name) => {
+    const v = versionTag(name).toLowerCase();
+    return v ? `${canonicalWeaponKey(name)}|${v}` : canonicalWeaponKey(name);
+  };
+
+  /**
+   * Strip purely cosmetic edition suffixes - "(Adept)", "(Timelost)", "(Harrowed)",
+   * "(Holofoil)" - from a weapon name. Any other parenthesised text is part of the
+   * weapon's real name and is kept: "Drang" and "Drang (Baroque)" are different
+   * weapons with different ranks (stripping every "(...)" used to merge them).
+   */
   const stripEdition = (name) =>
-    name.replace(/\s*\([^)]+\)\s*$/, '').trim();
+    name.replace(/(\s*\((?:adept|timelost|harrowed|holofoil)\))+\s*$/i, '').trim();
 
   const normFrame = (raw) => {
     if (!raw) return '';
@@ -305,24 +458,42 @@
   };
 
   /**
-   * Get a column value by trying multiple possible column name variants.
-   * Handles sheets where headers differ (e.g. "Perk 1" vs "PERKS Perk 1").
-   * @param {string[]} row
-   * @param {Record<string,number>} idx
-   * @param {...string} keys
-   * @returns {string}
+   * Does a sheet's frame cell describe the same frame as the one DIM shows?
+   * Both sides go through normFrameName, so "Adaptive Frame" == "Adaptive" and
+   * "Rapid-Fire Frame" == "Rapid Fire". Blank never matches.
    */
-  const getCol = (row, idx, ...keys) => {
-    for (const k of keys) {
-      if (idx[k] !== undefined) return (row[idx[k]] ?? '').trim();
-    }
-    return '';
+  const frameKey = (s) =>
+    // Weapon tabs call DIM's "Rapid-Fire Frame" simply "Rapid" ("Rapid Slug" for slugs).
+    normFrameName(s).replace(/\brapid fire\b/g, 'rapid');
+
+  const frameMatches = (sheetFrame, domFrame) => {
+    const a = frameKey(sheetFrame), b = frameKey(domFrame);
+    if (!a || !b) return false;
+    return a === b || a.replace(/\s/g, '') === b.replace(/\s/g, '');
+  };
+
+  /**
+   * Loose compatibility used only to decide whether two frames CONFLICT: equal, or one
+   * is a word-prefix of the other ("High-Impact" vs "High-Impact Longbow"). Errs on the
+   * side of "no conflict" so naming differences never hide data.
+   */
+  const frameCompatible = (a, b) => {
+    const x = frameKey(a), y = frameKey(b);
+    if (!x || !y) return true;
+    return x === y || x.startsWith(`${y} `) || y.startsWith(`${x} `)
+      || x.replace(/\s/g, '') === y.replace(/\s/g, '');
+  };
+
+  /** First integer in a rank cell ("12", "#12"); NaN when blank/non-numeric. */
+  const parseRank = (s) => {
+    const m = String(s ?? '').match(/\d+/);
+    return m ? Number(m[0]) : NaN;
   };
 
   /** Rank as a number; Infinity when the cell is blank. */
   const getRowRank = (row, idx) => {
-    const s = (row[idx['\#']] ?? '').trim();
-    return s ? Number(s) : Infinity;
+    const r = parseRank(getCol(row, idx, '#', 'Rank'));
+    return Number.isFinite(r) ? r : Infinity;
   };
 
   /**
@@ -332,10 +503,10 @@
   const getRowEssentialScore = (row, idx) => {
     return [
       getCol(row, idx, 'Perk 1', 'PERKS Perk 1'),
-      (row[idx['Perk 2']] ?? '').trim(),
-      (row[idx['Origin Trait']] ?? '').trim(),
-      (row[idx['ANALYSIS Notes']] ?? '').trim(),
-      (row[idx['Tier']] ?? '').trim(),
+      getCol(row, idx, 'Perk 2', 'PERKS Perk 2'),
+      getCol(row, idx, 'Origin Trait', 'PERKS Origin Trait', 'Origin'),
+      getCol(row, idx, 'ANALYSIS Notes', 'Notes'),
+      getCol(row, idx, 'Tier'),
     ].filter(Boolean).length;
   };
 
@@ -355,7 +526,8 @@
   };
 
   /**
-   * Deduplicate rows within a sheet by base weapon name, merging complementary entries.
+   * Deduplicate rows within a sheet by weapon name + variant (BRAVE/RotN/Pantheon
+   * versions are distinct entries and are NOT merged), merging complementary entries.
    * Rows are sorted by rank (ascending, unranked last), then fields are filled in from
    * subsequent rows wherever the base row has an empty cell. This handles the common
    * pattern where one entry has rank/tier and another has the actual perk data.
@@ -366,14 +538,14 @@
   const preprocessRows = (rows) => {
     if (!rows || rows.length < 2) return rows;
     const idx = buildIdx(rows);
-    const ni = idx['Name'];
+    const ni = colIndex(idx, 'Name');
     if (ni === undefined) return rows;
 
     const groups = new Map();
     for (const row of rows.slice(1)) {
       const rawName = (row[ni] ?? '').trim();
       if (!rawName) continue;
-      const key = canonicalWeaponKey(rawName);
+      const key = variantKey(rawName);
       if (!key) continue;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(row);
@@ -432,22 +604,69 @@
   };
 
   /**
-   * Find a data row matching the weapon name, also trying without edition suffix.
+   * Find every data row matching the weapon name (edition suffixes like
+   * "(Adept)" ignored). Several rows means the sheet lists multiple variants
+   * (e.g. standard + BRAVE version).
    * @param {string[][]} rows
    * @param {string} name
-   * @returns {string[]|null}
+   * @returns {string[][]}
    */
-  const findRow = (rows, name) => {
-    if (!rows || rows.length < 2) return null;
+  const findRows = (rows, name) => {
+    if (!rows || rows.length < 2) return [];
     const idx = buildIdx(rows);
-    const ni = idx['Name'];
-    if (ni === undefined) return null;
+    const ni = colIndex(idx, 'Name');
+    if (ni === undefined) return [];
     const target = canonicalWeaponKey(name);
-    const matches = rows.slice(1).filter((r) => canonicalWeaponKey(r[ni]) === target);
-    if (!matches.length) return null;
-    return matches.reduce((best, row) =>
-      isBetterRow(row, idx, best, idx) ? row : best
-    );
+    return rows.slice(1).filter((r) => canonicalWeaponKey(r[ni]) === target);
+  };
+
+  /** Split a perk cell ("A\nB" or "A / B") into lowercase names; "None" is ignored. */
+  const perkList = (cell) =>
+    (cell ?? '').split(/\n|\s\/\s/).map((x) => x.trim().toLowerCase()).filter((x) => x && x !== 'none');
+
+  /**
+   * Choose which sheet entry the popup is showing when the sheet has several for
+   * one name (standard / BRAVE / RotN / Pantheon). Each version has its own origin
+   * trait (Indomitability = BRAVE, Gravity Well = RotN, Elliptical Orbit = Pantheon,
+   * otherwise the weapon's own), so the origin trait is the primary signal.
+   * Preference order:
+   * 1. the variant's origin trait is among the perks the popup names,
+   * 2. matches the popup's element and frame,
+   * 3. the variant's Source appears in the popup text,
+   * 4. more of the popup's perks appear in the variant's perk columns,
+   * 5. the standard (unlabelled) entry, 6. best rank.
+   * @param {string[][]} candidates
+   * @param {Record<string,number>} idx
+   * @param {{ energy?: string|null, frameRaw?: string|null, text?: string, perkNames?: string[] }} hints
+   * @returns {string[]}
+   */
+  const pickVariant = (candidates, idx, hints = {}) => {
+    const ni = colIndex(idx, 'Name');
+    const ec = idx[ENERGY_COL];
+    const text = (hints.text ?? '').toLowerCase();
+    const names = new Set((hints.perkNames ?? []).map((n) => n.toLowerCase()));
+    const score = (row) => {
+      const originHit = perkList(getCol(row, idx, 'Origin Trait', 'PERKS Origin Trait', 'Origin')).some((o) => names.has(o)) ? 1 : 0;
+      const energyHit = ec !== undefined && hints.energy && energyMatches(row[ec], hints.energy) ? 1 : 0;
+      const frameHit = hints.frameRaw && frameMatches(getCol(row, idx, 'Frame', 'Archetype'), hints.frameRaw) ? 1 : 0;
+      const sources = getCol(row, idx, 'Source').split(/[,\n]+/).map((x) => x.trim().toLowerCase()).filter((x) => x.length >= 4);
+      const sourceHit = text && sources.some((x) => text.includes(x)) ? 1 : 0;
+      const pool = new Set([
+        ...perkList(getCol(row, idx, 'PERKS Barrel', 'Barrel')),
+        ...perkList(getCol(row, idx, 'Mag', 'PERKS Mag')),
+        ...perkList(getCol(row, idx, 'Perk 1', 'PERKS Perk 1')),
+        ...perkList(getCol(row, idx, 'Perk 2', 'PERKS Perk 2')),
+      ]);
+      const perkHits = [...names].filter((n) => pool.has(n)).length;
+      const plain = versionLabel(row[ni]) ? 0 : 1;
+      return [originHit, energyHit + frameHit, sourceHit, perkHits, plain, -getRowRank(row, idx)];
+    };
+    const cmp = (a, b) => {
+      const sa = score(a), sb = score(b);
+      for (let i = 0; i < sa.length; i++) if (sa[i] !== sb[i]) return sb[i] - sa[i];
+      return 0;
+    };
+    return [...candidates].sort(cmp)[0];
   };
 
   /**
@@ -462,7 +681,7 @@
    */
   const findArchetypeRow = (rows, idx, weaponType, frameName) => {
     if (!rows || rows.length < 2) return null;
-    const wi = idx['Weapon'], fi = idx['Frame'];
+    const wi = colIndex(idx, 'Weapon'), fi = colIndex(idx, 'Frame');
     if (wi === undefined || fi === undefined) return null;
     const targetWeapon = normWeaponType(weaponType);
     const targetFrame = normFrameName(frameName);
@@ -478,68 +697,129 @@
    * @returns {object}
    */
   const rowToWeapon = (row, idx) => {
-    const g = (k) => (row[idx[k]] ?? '').trim();
+    const g = (...keys) => getCol(row, idx, ...keys);
+    const cell = (i) => (i === undefined ? '' : (row[i] ?? '').trim());
+    const fullName = (row[colIndex(idx, 'Name')] ?? '').trim();
+    const baseName = fullName.split('\n')[0].trim();
+    const tag = versionTag(fullName);
     return {
-      name: g('Name').split('\n')[0].trim(),
-      energy: g('Energy'),
-      frame: g('Frame'),
-      barrel: getCol(row, idx, 'PERKS Barrel', 'Barrel'),
-      mag: g('Mag'),
-      perk1: getCol(row, idx, 'Perk 1', 'PERKS Perk 1'),
-      perk2: g('Perk 2'),
-      origin: g('Origin Trait'),
-      notes: g('ANALYSIS Notes'),
-      rank: g('\#'),
+      name: baseName,
+      key: variantKey(fullName),
+      version: versionLabel(fullName),
+      displayName: tag ? `${baseName} (${tag})` : baseName,
+      source: g('Source'),
+      energy: cell(idx[ENERGY_COL]),
+      frame: g('Frame', 'Archetype'),
+      barrel: g('PERKS Barrel', 'Barrel'),
+      mag: g('Mag', 'PERKS Mag'),
+      perk1: g('Perk 1', 'PERKS Perk 1'),
+      perk2: g('Perk 2', 'PERKS Perk 2'),
+      origin: g('Origin Trait', 'PERKS Origin Trait', 'Origin'),
+      masterwork: cell(idx[MW_COL]),
+      notes: g('ANALYSIS Notes', 'Notes'),
+      rank: g('#', 'Rank'),
       tier: g('Tier'),
     };
   };
 
   /**
-   * Find the best weapons (lowest rank) sharing energy type, frame archetype, or both.
+   * Find the best-ranked weapon in a sheet sharing the element and/or frame the
+   * popup is showing.
+   *
+   * `query` must come from the popup (DIM), NOT from the matched sheet row: the
+   * same weapon name can drop in several element/frame variants (Chrysura Melo,
+   * Spare Rations, ...) while the sheet only has one row for it, so using the
+   * sheet row's values made the lists disagree with the labels shown next to
+   * them. Unranked rows are ignored, and blank sheet cells never match.
+   *
    * @param {string[][]} rows
-   * @param {{ energy: string, frame: string }} current
+   * @param {{ energy: string|null, frame: string|null }} query
    */
-  const findSuperiors = (rows, current) => {
+  const findSuperiors = (rows, query) => {
     const idx = buildIdx(rows);
+    const ni = colIndex(idx, 'Name');
     const all = rows.slice(1)
-      .filter((r) => r[idx['Name']]?.trim())
+      .filter((r) => ni !== undefined && (r[ni] ?? '').trim())
       .map((r) => rowToWeapon(r, idx))
-      .sort((a, b) => Number(a.rank) - Number(b.rank));
+      .filter((w) => Number.isFinite(parseRank(w.rank)))
+      .sort((a, b) => parseRank(a.rank) - parseRank(b.rank));
+
+    const wantEnergy = !!query.energy, wantFrame = !!query.frame;
+    const energyOk = (w) => energyMatches(w.energy, query.energy);
+    const frameOk = (w) => frameMatches(w.frame, query.frame);
+
     return {
-      byEnergy: all.find((w) => w.energy === current.energy),
-      byFrame: all.find((w) => w.frame === current.frame),
-      byBoth: all.find((w) => w.energy === current.energy && w.frame === current.frame),
+      byEnergy: wantEnergy ? all.find(energyOk) : undefined,
+      byFrame: wantFrame ? all.find(frameOk) : undefined,
+      byBoth: wantEnergy && wantFrame ? all.find((w) => energyOk(w) && frameOk(w)) : undefined,
+    };
+  };
+
+  /**
+   * Does the sheet entry describe the same weapon version the popup shows? It does
+   * not when the element differs, or when the frame differs and DIM's frame is a
+   * frame the sheet knows about (so a mere naming difference can't trigger it).
+   * @param {{ energy: string, frame: string, tier: string, rank: string }} weapon - sheet data
+   * @param {{ energy: string|null, frame: string|null, frameRaw: string|null }} info - popup data
+   * @param {Set<string>} frameVocab - every frameKey used anywhere in the sheet
+   * @returns {{ conflict: boolean, notice: string }}
+   */
+  const assessVersion = (weapon, info, frameVocab = new Set()) => {
+    const energyConflict = !!weapon.energy && !!info.energy && !energyMatches(weapon.energy, info.energy);
+    const sheetFrame = weapon.frame.split('\n')[0];
+    const frameConflict = !!sheetFrame && !!info.frameRaw
+      && !frameCompatible(sheetFrame, info.frameRaw)
+      && frameVocab.has(frameKey(info.frameRaw));
+    if (!energyConflict && !frameConflict) return { conflict: false, notice: '' };
+    const sheetVariant = [weapon.energy, normFrame(sheetFrame)].filter(Boolean).join(' / ');
+    const popupVariant = [info.energy, info.frame].filter(Boolean).join(' / ');
+    return {
+      conflict: true,
+      notice: `Aegis ranks a different version of this weapon (${sheetVariant}, ${weapon.tier}-tier #${weapon.rank}). `
+        + `This ${popupVariant} version isn't in the tier list.`,
     };
   };
 
   /**
    * Fetch all sheet tabs in parallel and return the best match across all tabs.
-   * Handles weapons that appear in multiple tabs (e.g. High Albedo in Sidearms + Rocket Sidearms).
+   * Handles weapons that appear in multiple tabs (e.g. a weapon listed in two categories)
+   * and weapons the sheet lists in several variants (BRAVE / RotN / Pantheon).
    * @param {string} name
    * @param {() => boolean} stale
-   * @returns {Promise<{rows: string[][], row: string[], tab: string}|null>}
+   * @param {{ energy?: string|null, frameRaw?: string|null, text?: string, perkNames?: string[] }} [hints] - popup data used to pick a variant
+   * @returns {Promise<{rows: string[][], row: string[], tab: string, variants: string[][], frameVocab: Set<string>}|null>}
    */
-  const findWeapon = async (name, stale) => {
+  const findWeapon = async (name, stale, hints = {}) => {
     const results = await Promise.allSettled(ALL_TABS.map(getSheet));
     if (stale()) return null;
     let best = null;
+    const frameVocab = new Set();
     for (let i = 0; i < ALL_TABS.length; i++) {
       if (results[i].status !== 'fulfilled') continue;
       const rows = results[i].value;
-      const row = findRow(rows, name);
-      if (!row) continue;
+      const fidx = buildIdx(rows);
+      const fci = colIndex(fidx, 'Frame', 'Archetype');
+      if (fci !== undefined) {
+        for (const r of rows.slice(1)) { const k = frameKey(r[fci]); if (k) frameVocab.add(k); }
+      }
+      const candidates = findRows(rows, name);
+      if (!candidates.length) continue;
       const idx = buildIdx(rows);
+      const row = pickVariant(candidates, idx, hints);
       if (!best || isBetterRow(row, idx, best.row, buildIdx(best.rows))) {
-        best = { rows, row, tab: ALL_TABS[i] };
+        best = { rows, row, tab: ALL_TABS[i], variants: candidates.filter((c) => c !== row) };
       }
     }
+    if (best) best.frameVocab = frameVocab;
     return best;
   };
 
   /**
    * Extract the weapon name, energy type, and frame archetype from the popup DOM.
+   * `frame` is the display label ("Adaptive"); `frameRaw` is DIM's text
+   * ("Adaptive Frame") and is what gets compared against the sheet.
    * @param {Element} popup
-   * @returns {{ name: string, energy: string|null, frame: string|null }|null}
+   * @returns {{ name: string, energy: string|null, frame: string|null, frameRaw: string|null }|null}
    */
   const extractWeaponInfo = (popup) => {
     const name = popup.querySelector('h1 span')?.textContent?.trim();
@@ -550,7 +830,7 @@
       if (popup.querySelector(`[title="${e}"]`)) { energy = e; break; }
     }
 
-    let frame = null;
+    let frame = null, frameRaw = null;
     const perksBtn = popup.querySelector('button[title^="Display perks"]');
     const frameRow = perksBtn?.parentElement?.previousElementSibling;
     if (frameRow) {
@@ -561,11 +841,38 @@
         const leaf = [...textDiv.querySelectorAll('div')].find(
           (d) => !d.children.length && d.textContent.trim()
         );
-        frame = normFrame(leaf?.textContent.trim() ?? textDiv.textContent.trim());
+        frameRaw = leaf?.textContent.trim() ?? textDiv.textContent.trim();
+        frame = normFrame(frameRaw);
       }
     }
 
-    return { name, energy, frame };
+    return { name, energy, frame, frameRaw };
+  };
+
+  /**
+   * Names of the perks the popup shows (equipped plugs). DIM prints them as <h2>
+   * headings in its list view; other attributes are collected too in case another
+   * view exposes names via title/aria-label/alt. Used to find the origin trait.
+   * @param {Element} popup
+   * @returns {string[]}
+   */
+  const extractPerkNames = (popup) => {
+    const perksBtn = popup.querySelector('button[title^="Display perks"]');
+    const root = perksBtn?.parentElement;
+    if (!root) return [];
+    const out = new Set();
+    for (const el of root.querySelectorAll('h2')) {
+      const t = el.textContent?.trim();
+      if (t) out.add(t);
+    }
+    for (const el of root.querySelectorAll('[title], [aria-label], img[alt]')) {
+      if (el === perksBtn || perksBtn.contains(el)) continue;
+      for (const v of [el.getAttribute('title'), el.getAttribute('aria-label'), el.getAttribute('alt')]) {
+        const t = v?.trim();
+        if (t && t.length <= 60) out.add(t);
+      }
+    }
+    return [...out];
   };
 
   /**
@@ -577,7 +884,7 @@
    * @returns {Set<string>}
    */
   const buildWeaponTypeKeys = (rows, idx) => {
-    const wi = idx['Weapon'];
+    const wi = colIndex(idx, 'Weapon');
     if (wi === undefined) return new Set();
     return new Set(
       rows.slice(1)
@@ -668,13 +975,13 @@
   const sectionBox = (title, sectionKey = title) => {
     const box = aegisEl('details', 'aegis-section');
     const stateKey = `${SECTION_STATE_PREFIX}${sectionKey}`;
-    
+
     // Default sections to open unless user collapsed them before.
     box.open = GM_getValue(stateKey, true);
     box.addEventListener('toggle', () => {
       GM_setValue(stateKey, box.open);
     });
-    
+
     box.appendChild(makeEl('summary', { className: 'aegis-section-header', textContent: title }));
     return box;
   };
@@ -751,48 +1058,70 @@
   /**
    * Inject the recommended-perks and best-in-category sections after the perk sockets.
    * @param {Element} popup
-   * @param {object} weapon
+   * @param {object} weapon - sheet data for this weapon
    * @param {{ byEnergy?: object, byFrame?: object, byBoth?: object }} sup
    * @param {string} tab - Aegis sheet tab name used as category label
-   * @param {string|null} energy
-   * @param {string|null} frame
+   * @param {{ energy: string|null, frame: string|null }} info - popup data (used for labels)
+   * @param {{ assessment: {conflict: boolean, notice: string}, hideWeapon: boolean, others: object[] }} opts
+   *   hideWeapon: the sheet entry is a different version, so don't show its perks;
+   *   others: other sheet entries (BRAVE/RotN/...) for the same weapon name
    */
-  const injectPerksAndSuperiors = (popup, weapon, sup, tab, energy, frame) => {
+  const injectPerksAndSuperiors = (popup, weapon, sup, tab, info, { assessment, hideWeapon, others = [] }) => {
+    const { energy, frame } = info;
     const perksBtn = popup.querySelector('button[title^="Display perks"]');
     const perksSection = perksBtn?.parentElement;
     if (!perksSection) return;
 
-    const perksBox = sectionBox('Aegis Recommended Perks', 'recommended_perks');
-    for (const [label, raw] of [
-      ['Barrel', weapon.barrel],
-      ['Mag', weapon.mag],
-      ['Perk 1', weapon.perk1],
-      ['Perk 2', weapon.perk2],
-      ['Origin', weapon.origin],
-    ]) {
+    const perksBox = hideWeapon
+      ? sectionBox('Aegis', 'version_notice')
+      : sectionBox('Aegis Recommended Perks', 'recommended_perks');
+    if (hideWeapon) {
+      perksBox.appendChild(makeEl('div', { className: 'aegis-version-note', textContent: assessment.notice }));
+    }
+    for (const [label, raw, clickable] of (hideWeapon ? [] : [
+      ['Barrel', weapon.barrel, true],
+      ['Mag', weapon.mag, true],
+      ['Perk 1', weapon.perk1, true],
+      ['Perk 2', weapon.perk2, true],
+      ['Origin', weapon.origin, true],
+      ['Masterwork', weapon.masterwork, false],
+    ])) {
       const perks = (raw ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
       if (!perks.length) continue;
       const row = makeEl('div', { className: 'aegis-row' });
       const lbl = makeEl('span', { className: 'aegis-label', textContent: label });
-      lbl.style.width = '48px';
+      lbl.style.width = '64px';
       const val = makeEl('span');
       val.style.cssText = 'flex:1; overflow-wrap:break-word;';
-      val.appendChild(renderPerkSpans(raw));
+      if (clickable) val.appendChild(renderPerkSpans(raw));
+      else val.textContent = perks.join(' / ');
       row.appendChild(lbl);
       row.appendChild(val);
       perksBox.appendChild(row);
     }
 
+    if (others.length && !hideWeapon) {
+      // The sheet has several entries for this weapon name and the popup can't tell us
+      // which one this is, so say which one was used and list the rest.
+      const label = (w) => `${w.version ? w.version : 'standard version'} (${w.tier}-tier #${w.rank})`;
+      perksBox.appendChild(makeEl('div', {
+        className: 'aegis-version-note',
+        textContent: `Aegis lists ${others.length + 1} versions of this weapon. Showing: ${label(weapon)}. Other: ${others.map(label).join(', ')}.`,
+      }));
+    }
+
     const supBox = sectionBox(`Best in ${tab}`, 'best_in');
+    let entries = 0;
     const addSupEntry = (labelText, w) => {
       if (!w) return;
-      const isSelf = normName(w.name) === normName(weapon.name);
+      entries++;
+      const isSelf = w.key === weapon.key;
       const row = makeEl('div', { className: 'aegis-sup-row' });
       const left = makeEl('span', { className: 'aegis-sup-left' });
       left.appendChild(makeEl('span', { className: 'aegis-sup-label', textContent: labelText }));
       const nameEl = makeEl('span', {
         className: `aegis-sup-name aegis-clickable${isSelf ? ' aegis-highlight' : ''}`,
-        textContent: w.name,
+        textContent: w.displayName,
       });
       nameEl.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -808,8 +1137,12 @@
     if (frame) addSupEntry(frame, sup.byFrame);
     if (energy && frame) addSupEntry(`${energy}/${frame}`, sup.byBoth);
 
+    if (assessment.conflict && !hideWeapon) {
+      supBox.appendChild(makeEl('div', { className: 'aegis-version-note', textContent: assessment.notice }));
+    }
+
     perksSection.after(perksBox);
-    if (supBox.children.length > 1) perksBox.after(supBox);
+    if (entries > 0) perksBox.after(supBox);
   };
 
   /**
@@ -821,8 +1154,8 @@
    */
   const injectArchetypeOverlay = (archInfo, row, idx) => {
     const { nameEl } = archInfo;
-    const tier = (row[idx['Tier']] ?? '').trim();
-    const notes = (row[idx['ANALYSIS Notes']] ?? '').trim();
+    const tier = getCol(row, idx, 'Tier');
+    const notes = getCol(row, idx, 'ANALYSIS Notes', 'Notes');
 
     if (tier) {
       // A zero-size, zero-line-height anchor holds the actual badge out of
@@ -892,7 +1225,14 @@
     const info = extractWeaponInfo(popup);
 
     const [found, archRows] = await Promise.all([
-      info?.name ? findWeapon(info.name, stale) : Promise.resolve(null),
+      info?.name
+        ? findWeapon(info.name, stale, {
+          energy: info.energy,
+          frameRaw: info.frameRaw,
+          text: popup.textContent ?? '',
+          perkNames: extractPerkNames(popup),
+        })
+        : Promise.resolve(null),
       getSheet(ARCHETYPES_TAB).catch(() => null),
     ]);
 
@@ -901,11 +1241,21 @@
     if (found) {
       const idx = buildIdx(found.rows);
       const weapon = rowToWeapon(found.row, idx);
-      const sup = findSuperiors(found.rows, weapon);
+      if (idx[ENERGY_COL] === undefined) {
+        warnOnce(`noenergy_${found.tab}`, `No element column found in the "${found.tab}" tab; element rankings are hidden. Run "Aegis: log sheet structure" from the userscript menu and share the output.`);
+      }
 
-      injectBadges(popup, weapon);
-      injectNote(popup, weapon);
-      injectPerksAndSuperiors(popup, weapon, sup, found.tab, info.energy, info.frame);
+      // Compare against what the popup shows, not what the sheet row says.
+      const sup = findSuperiors(found.rows, { energy: info.energy, frame: info.frameRaw });
+      const assessment = assessVersion(weapon, info, found.frameVocab);
+      const hideWeapon = assessment.conflict && hideMismatchedVersions();
+
+      if (!hideWeapon) {
+        injectBadges(popup, weapon);
+        injectNote(popup, weapon);
+      }
+      const others = found.variants.map((r) => rowToWeapon(r, idx));
+      injectPerksAndSuperiors(popup, weapon, sup, found.tab, info, { assessment, hideWeapon, others });
     }
 
     if (archRows) {
@@ -961,5 +1311,48 @@
       }
     }
   }).observe(document.body, { childList: true, subtree: true });
+
+  // ---------------------------------------------------------------------------
+  // Userscript menu helpers (Tampermonkey/Violentmonkey icon -> script name)
+  // ---------------------------------------------------------------------------
+
+  /** Log each tab's headers, detected element/masterwork columns and first rows. */
+  const logSheetStructure = async () => {
+    for (const tab of [...ALL_TABS, ARCHETYPES_TAB]) {
+      try {
+        const rows = await getSheet(tab);
+        const idx = buildIdx(rows);
+        const header = rows[0] ?? [];
+        const ni = colIndex(idx, 'Name');
+        const named = rows.slice(1).filter((r) => ni === undefined || (r[ni] ?? '').trim());
+        const ec = idx[ENERGY_COL], mc = idx[MW_COL];
+        const label = (i) => (i === undefined ? 'NOT FOUND' : `"${header[i]}" (col ${i})`);
+        console.groupCollapsed(`[DIM Aegis] ${tab}: ${named.length} rows`);
+        console.log('Headers:', header);
+        console.log('Element column:', label(ec),
+          ec === undefined ? '' : `- ${named.filter((r) => hasEnergyValue(r[ec])).length}/${named.length} rows have a valid element`);
+        console.log('Masterwork column:', label(mc),
+          mc === undefined ? '' : `- ${named.filter((r) => (r[mc] ?? '').trim()).length}/${named.length} rows filled`);
+        console.table(rows.slice(1, 4));
+        console.groupEnd();
+      } catch (error) {
+        logError(`Could not inspect ${tab}`, error);
+      }
+    }
+  };
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Aegis: log sheet structure (console)', logSheetStructure);
+    GM_registerMenuCommand('Aegis: toggle hiding of unranked weapon versions', () => {
+      const next = !hideMismatchedVersions();
+      GM_setValue('aegis_hide_mismatched', next);
+      console.info(`[DIM Aegis] Hiding unranked weapon versions: ${next ? 'ON' : 'OFF'} (applies to the next popup).`);
+    });
+    GM_registerMenuCommand('Aegis: clear cached sheet data', () => {
+      clearSheetCache();
+      memCache.clear();
+      console.info('[DIM Aegis] Cache cleared; data will be re-fetched on the next popup.');
+    });
+  }
 
 })();
