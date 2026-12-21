@@ -38,15 +38,16 @@
   const ENERGY_TYPES = ['Kinetic', 'Stasis', 'Solar', 'Arc', 'Void', 'Strand'];
 
   /**
-   * Some weapons are listed in several editions (standard / BRAVE / RotN / Pantheon)
-   * that only differ by origin trait. DIM's grid view shows perk icons, not names, so
-   * edition-specific origin traits are recognised by icon file (the 32-hex file name).
-   * Add more here as they are identified (e.g. Pantheon's "Elliptical Orbit").
+   * Some weapons are listed in several editions (standard / BRAVE / RotN / Pantheon) that
+   * differ by origin trait. DIM's list view prints perk names but the grid view only shows
+   * icons, so editions are recognised by the origin trait's icon file (the 32-hex file name).
+   * Icons verified against light.gg and DIM item popups.
    */
-  const EDITION_ORIGIN_ICONS = {
-    '82a2dd97afec22865d0a1098c1de59ff': 'Indomitability', // BRAVE
-    '0b6af1483945356f9ebc56595861c232': 'Gravity Well', // Rite of the Nine
-  };
+  const EDITIONS = [
+    { tag: 'BRAVE', trait: 'Indomitability', icon: '82a2dd97afec22865d0a1098c1de59ff' },
+    { tag: 'RotN', trait: 'Gravity Well', icon: '0b6af1483945356f9ebc56595861c232' },
+    { tag: 'Pantheon', trait: 'Elliptical Orbit', icon: '381045b1261b3ec97cc1bf8c10029dd5' },
+  ];
 
   // Invalidate cached sheet data when the script version changes
   if (GM_getValue('aegis_version', null) !== SCRIPT_VERSION) {
@@ -367,20 +368,27 @@
   const rowToWeapon = (row, idx) => {
     const g = (...names) => getCol(row, idx, ...names);
     const [base, ...extra] = g('Name').split('\n');
-    // Extra lines mark an edition: "BRAVE version", "RotN version", "Pantheon version".
+    // Extra name lines mark an edition: "BRAVE version", "RotN version", "Pantheon version".
     const tag = extra.join(' ').replace(/\bversion\b/i, '').replace(/\s+/g, ' ').trim();
+    const origin = g('Origin Trait');
+    // The origin trait decides the edition (some editions aren't tagged in the name);
+    // the tag is the fallback (Cold Comfort's RotN row lists a non-RotN origin).
+    const originLines = origin.split('\n').map((o) => o.trim().toLowerCase());
+    const edition = (EDITIONS.find((e) => originLines.includes(e.trait.toLowerCase()))
+      ?? EDITIONS.find((e) => e.tag.toLowerCase() === tag.toLowerCase()))?.tag ?? '';
     const name = base.trim();
     return {
       name,
-      tag,
-      displayName: tag ? `${name} (${tag})` : name,
+      edition,
+      tag: edition || tag,
+      displayName: edition || tag ? `${name} (${edition || tag})` : name,
       energy: g('Energy', 'INFO Energy'),
       frame: g('Frame').split('\n')[0],
       barrel: g('PERKS Barrel', 'Barrel'),
       mag: g('Mag'),
       perk1: g('Perk 1', 'PERKS Perk 1'),
       perk2: g('Perk 2'),
-      origin: g('Origin Trait'),
+      origin,
       masterwork: g('MW'),
       notes: g('ANALYSIS Notes'),
       rank: g('#'),
@@ -389,21 +397,18 @@
   };
 
   /**
-   * Pick the sheet entry the popup is showing when a name has several (editions).
-   * Preference: the edition's origin trait is among the popup's perks (an edition-specific
-   * trait counts more than a standard one), then element + frame match, then the
-   * standard entry, then the best rank.
+   * Pick the sheet entry the popup is showing when a name has several (editions): same
+   * edition first (the standard one when the popup's edition is unknown), then element +
+   * frame, then rank.
    */
-  const pickVariant = (candidates, idx, hints) => {
-    const perks = new Set(hints.perkNames.map((n) => n.toLowerCase()));
+  const pickVariant = (candidates, idx, info) => {
+    const wanted = info.edition ?? '';
     const score = (row) => {
       const w = rowToWeapon(row, idx);
-      const originHit = w.origin.split('\n').some((o) => perks.has(o.trim().toLowerCase()));
       return [
-        originHit ? (w.tag ? 2 : 1) : 0,
-        energyMatches(w.energy, hints.energy) + frameMatches(w.frame, hints.frameRaw),
-        w.tag ? 0 : 1,
-        -Number(w.rank),
+        w.edition === wanted ? 1 : 0,
+        energyMatches(w.energy, info.energy) + frameMatches(w.frame, info.frameRaw),
+        -(Number(w.rank) || 1e9),
       ];
     };
     const scored = candidates.map((row) => [row, score(row)]);
@@ -417,11 +422,10 @@
   /**
    * Find the weapon in whichever tab lists it. Returns the sheet entry matching the
    * popup, the other editions of the same name, and every frame name the sheet uses.
-   * @param {string} name
-   * @param {{ energy: string|null, frameRaw: string|null, perkNames: string[] }} hints
+   * @param {object} info - popup data from extractWeaponInfo
    * @param {() => boolean} stale
    */
-  const findWeapon = async (name, hints, stale) => {
+  const findWeapon = async (info, stale) => {
     const results = await Promise.allSettled(ALL_TABS.map(getSheet));
     if (stale()) return null;
     const tabs = results.flatMap((r, i) => {
@@ -432,11 +436,11 @@
     const frameVocab = new Set(
       tabs.flatMap((t) => t.rows.slice(1).map((r) => frameKey(getCol(r, t.idx, 'Frame'))).filter(Boolean))
     );
-    const target = nameKey(name);
+    const target = nameKey(info.name);
     for (const { tab, rows, idx } of tabs) {
       const candidates = rows.slice(1).filter((r) => nameKey(getCol(r, idx, 'Name')) === target);
       if (!candidates.length) continue;
-      const row = pickVariant(candidates, idx, hints);
+      const row = pickVariant(candidates, idx, info);
       return { tab, rows, idx, row, others: candidates.filter((c) => c !== row), frameVocab };
     }
     return null;
@@ -463,12 +467,13 @@
   };
 
   /**
-   * True when the sheet entry is a different version of the weapon than the popup:
-   * another element, or another frame (only counted when DIM's frame is one the sheet
-   * knows, and "High-Impact" vs "High-Impact Longbow" style prefixes are tolerated, so
-   * naming differences don't hide data).
+   * True when the sheet entry is a different version of the weapon than the popup: another
+   * edition (when the popup's is known), another element, or another frame (only counted when
+   * DIM's frame is one the sheet knows, and "High-Impact" vs "High-Impact Longbow" style
+   * prefixes are tolerated, so naming differences never hide data).
    */
   const versionConflict = (weapon, info, frameVocab) => {
+    if (info.edition != null && weapon.edition !== info.edition) return true;
     if (weapon.energy && info.energy && !energyMatches(weapon.energy, info.energy)) return true;
     const a = frameKey(weapon.frame), b = frameKey(info.frameRaw);
     return !!a && !!b && a !== b && frameVocab.has(b)
@@ -500,19 +505,42 @@
 
   const perksButton = (popup) => popup.querySelector('button[title^="Display perks"]');
 
-  /** Leaf text divs of the intrinsic frame row: [name, "600 rpm / 21 impact", ...]. */
+  const isInjected = (el) => el.hasAttribute(AEGIS_ATTR);
+
+  /** An element's own text nodes, ignoring child elements (so injected chips don't count). */
+  const ownText = (el) =>
+    [...el.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent).join('').trim();
+
+  /**
+   * Text divs of the intrinsic frame row: [name, "600 rpm / 21 impact", ...]. Elements this
+   * script injected are ignored, so the result is the same before and after injection.
+   */
   const frameLeaves = (popup) => {
     const frameRow = perksButton(popup)?.parentElement?.previousElementSibling;
     const textDiv = frameRow && [...frameRow.children].find(
       (c) => !c.querySelector('.item-img') && !c.querySelector('img')
     );
     return textDiv
-      ? [...textDiv.querySelectorAll('div')].filter((d) => !d.children.length && d.textContent.trim())
+      ? [...textDiv.querySelectorAll('div')].filter(
+        (d) => !isInjected(d) && [...d.children].every(isInjected) && ownText(d)
+      )
       : [];
   };
 
   /**
-   * Weapon name, element and frame from the popup. `frame` is the display label
+   * Edition ("BRAVE" / "RotN" / "Pantheon", '' for standard) from the origin trait icons in
+   * the perk sockets, or null when no perk icons are rendered (edition unknown). Icons are
+   * used because they're the same in list and grid view and in every DIM language.
+   */
+  const extractEdition = (popup) => {
+    const icons = [...(perksButton(popup)?.parentElement?.querySelectorAll('image') ?? [])]
+      .map((img) => (img.getAttribute('href') ?? '').match(/([0-9a-f]{32})\.\w+$/)?.[1]);
+    if (!icons.length) return null;
+    return EDITIONS.find((e) => icons.includes(e.icon))?.tag ?? '';
+  };
+
+  /**
+   * Weapon name, element, frame and edition from the popup. `frame` is the display label
    * ("Rapid"); `frameRaw` is DIM's text ("Rapid-Fire Frame").
    * @param {Element} popup
    */
@@ -520,25 +548,9 @@
     const name = popup.querySelector('h1 span')?.textContent?.trim();
     if (!name) return null;
     const energy = ENERGY_TYPES.find((e) => popup.querySelector(`[title="${e}"]`)) ?? null;
-    const frameRaw = frameLeaves(popup)[0]?.textContent.trim() ?? null;
-    return { name, energy, frame: frameRaw && normFrame(frameRaw), frameRaw };
-  };
-
-  /**
-   * Perk names that identify the weapon's edition. List view prints perk names (<h2>);
-   * both views carry perk icons, which are looked up in EDITION_ORIGIN_ICONS.
-   * @param {Element} popup
-   * @returns {string[]}
-   */
-  const extractPerkNames = (popup) => {
-    const root = perksButton(popup)?.parentElement;
-    if (!root) return [];
-    const names = [...root.querySelectorAll('h2')].map((h) => h.textContent.trim());
-    for (const img of root.querySelectorAll('image')) {
-      const id = (img.getAttribute('href') ?? '').match(/([0-9a-f]{32})\.\w+$/)?.[1];
-      if (EDITION_ORIGIN_ICONS[id]) names.push(EDITION_ORIGIN_ICONS[id]);
-    }
-    return names.filter(Boolean);
+    const frameLeaf = frameLeaves(popup)[0];
+    const frameRaw = frameLeaf ? ownText(frameLeaf) : null;
+    return { name, energy, frame: frameRaw && normFrame(frameRaw), frameRaw, edition: extractEdition(popup) };
   };
 
   /**
@@ -563,7 +575,7 @@
    */
   const extractArchetypeInfo = (popup, weaponTypeKeys) => {
     const [nameEl, statsEl = null] = frameLeaves(popup);
-    const frameName = nameEl?.textContent?.trim();
+    const frameName = nameEl && ownText(nameEl);
     const weaponType = frameName && findWeaponTypeLabel(popup, weaponTypeKeys);
     return weaponType ? { weaponType, frameName, nameEl, statsEl } : null;
   };
@@ -662,8 +674,11 @@
 
     let box;
     if (hide) {
-      const sheetVariant = [weapon.energy, normFrame(weapon.frame)].filter(Boolean).join(' / ');
-      const popupVariant = [info.energy, info.frame].filter(Boolean).join(' / ');
+      const editionDiffers = info.edition != null && weapon.edition !== info.edition;
+      const variant = (edition, energy, frame) =>
+        [editionDiffers && (edition || 'standard'), energy, frame].filter(Boolean).join(' / ');
+      const sheetVariant = variant(weapon.edition, weapon.energy, normFrame(weapon.frame));
+      const popupVariant = variant(info.edition, info.energy, info.frame);
       box = sectionBox('Aegis', 'version_notice');
       box.appendChild(noteEl(
         `Aegis only ranks the ${sheetVariant} version of this weapon (${weapon.tier}-tier #${weapon.rank}), not this ${popupVariant} one.`
@@ -689,8 +704,8 @@
         row.append(lbl, val);
         box.appendChild(row);
       }
-      if (others.length) {
-        // Several editions share this name and the popup couldn't tell which one this is.
+      if (others.length && info.edition == null) {
+        // Several editions share this name and the popup showed no perk icons to tell them apart.
         const label = (w) => `${w.tag ? `${w.tag} version` : 'standard version'} (${w.tier}-tier #${w.rank})`;
         box.appendChild(noteEl(
           `Aegis lists ${others.length + 1} versions of this weapon. Showing: ${label(weapon)}. Other: ${others.map(label).join(', ')}.`
@@ -786,10 +801,9 @@
     if (!isOverviewActive(popup)) return;
 
     const info = extractWeaponInfo(popup);
-    const hints = info && { energy: info.energy, frameRaw: info.frameRaw, perkNames: extractPerkNames(popup) };
 
     const [found, archRows] = await Promise.all([
-      info ? findWeapon(info.name, hints, stale) : null,
+      info ? findWeapon(info, stale) : null,
       getSheet(ARCHETYPES_TAB).catch(() => null),
     ]);
 
@@ -822,23 +836,29 @@
 
   let contentObs = null, debounceTimer = null;
 
+  /** Identity of the item shown: editions and variants of one weapon share a name. */
+  const signature = (popup) => {
+    const i = extractWeaponInfo(popup);
+    return i && [i.name, i.energy, i.frameRaw, i.edition].join('|');
+  };
+
   /**
-   * Attach a mutation observer that re-runs processPopup when the weapon changes
-   * or when the Overview tab is re-shown after a tab switch.
+   * Re-run processPopup when the shown item changes (DIM can reuse the popup element), when
+   * the popup finishes rendering, or when the Overview tab is re-shown after a tab switch.
    * @param {Element} popup
    */
   const watchPopupContent = (popup) => {
     contentObs?.disconnect();
-    let lastName = popup.querySelector('h1 span')?.textContent?.trim() ?? '';
+    let lastSig = signature(popup);
 
     contentObs = new MutationObserver(() => {
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         if (!isOverviewActive(popup)) return;
-        const cur = popup.querySelector('h1 span')?.textContent?.trim() ?? '';
-        if (!cur) return;
-        if (cur !== lastName || !popup.querySelector(`[${AEGIS_ATTR}]`)) {
-          lastName = cur;
+        const sig = signature(popup);
+        if (!sig) return;
+        if (sig !== lastSig || !popup.querySelector(`[${AEGIS_ATTR}]`)) {
+          lastSig = sig;
           processPopup(popup);
         }
       }, 150);
@@ -861,6 +881,4 @@
       }
     }
   }).observe(document.body, { childList: true, subtree: true });
-
-
 })();
