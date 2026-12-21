@@ -2,7 +2,7 @@
 // @name         DIM Aegis Overlay
 // @namespace    Revadike
 // @author       Revadike
-// @version      1.4.2
+// @version      1.5.0
 // @description  Overlays Aegis weapon tier list data on DIM item popups
 // @match        https://app.destinyitemmanager.com/*
 // @match        https://beta.destinyitemmanager.com/*
@@ -34,16 +34,22 @@
     'Rocket Sidearms', 'Traces', 'HGLs', 'LFRs', 'LMGs', 'Rockets',
     'Swords', 'Other',
   ];
-
   const ARCHETYPES_TAB = 'Archetypes';
-
   const ENERGY_TYPES = ['Kinetic', 'Stasis', 'Solar', 'Arc', 'Void', 'Strand'];
 
-  const logError = (context, error) => {
-    console.error(`[DIM Aegis] ${context}`, error);
-  };
+  /**
+   * Some weapons are listed in several editions (standard / BRAVE / RotN / Pantheon) that
+   * differ by origin trait. DIM's list view prints perk names but the grid view only shows
+   * icons, so editions are recognised by the origin trait's icon file (the 32-hex file name).
+   * Icons verified against light.gg and DIM item popups.
+   */
+  const EDITIONS = [
+    { tag: 'BRAVE', trait: 'Indomitability', icon: '82a2dd97afec22865d0a1098c1de59ff' },
+    { tag: 'RotN', trait: 'Gravity Well', icon: '0b6af1483945356f9ebc56595861c232' },
+    { tag: 'Pantheon', trait: 'Elliptical Orbit', icon: '381045b1261b3ec97cc1bf8c10029dd5' },
+  ];
 
-  // Invalidate cached sheet data when script version changes
+  // Invalidate cached sheet data when the script version changes
   if (GM_getValue('aegis_version', null) !== SCRIPT_VERSION) {
     for (const tab of [...ALL_TABS, ARCHETYPES_TAB]) {
       GM_setValue(`aegis_data_${tab}`, null);
@@ -174,6 +180,13 @@
       flex-shrink: 0;
       white-space: nowrap;
     }
+    .aegis-version-note {
+      color: var(--theme-text-secondary, #aaa);
+      font-size: 10px;
+      font-style: italic;
+      line-height: 1.4;
+      margin: 0 0 3px;
+    }
     .aegis-highlight {
       color: var(--theme-accent-primary, #e8a534);
     }
@@ -241,18 +254,61 @@
   const memCache = new Map();
   const pendingSheets = new Map();
 
+  const getSheet = async (tab) => {
+    if (pendingSheets.has(tab)) return pendingSheets.get(tab);
+
+    const load = (async () => {
+      try {
+        if (memCache.has(tab)) return memCache.get(tab);
+        const dk = `aegis_data_${tab}`, tk = `aegis_ts_${tab}`;
+        const stored = GM_getValue(dk, null);
+        if (stored && Date.now() - GM_getValue(tk, 0) < CACHE_TTL) {
+          const rows = JSON.parse(stored);
+          memCache.set(tab, rows);
+          return rows;
+        }
+        const rows = await fetchSheet(tab);
+        GM_setValue(dk, JSON.stringify(rows));
+        GM_setValue(tk, Date.now());
+        memCache.set(tab, rows);
+        return rows;
+      } catch (error) {
+        console.error(`[DIM Aegis] Failed to load ${tab} sheet`, error);
+        throw error;
+      }
+    })();
+    pendingSheets.set(tab, load);
+    load.then(
+      () => pendingSheets.delete(tab),
+      () => pendingSheets.delete(tab),
+    );
+    return load;
+  };
+
+  // ---------------------------------------------------------------------------
+  // Sheet helpers
+  // ---------------------------------------------------------------------------
+
   const buildIdx = (rows) =>
-    Object.fromEntries((rows[0] ?? []).map((col, i) => [col, i]));
+    Object.fromEntries((rows[0] ?? []).map((col, i) => [col.trim(), i]));
 
+  /** Trimmed value of the first of `names` that exists as a column ('' if none). */
+  const getCol = (row, idx, ...names) => {
+    const name = names.find((n) => idx[n] !== undefined);
+    return name === undefined ? '' : (row[idx[name]] ?? '').trim();
+  };
+
+  /** Lowercase first line of a name, normalising curly apostrophes and spaces. */
   const normName = (s) =>
-    (s ?? '').split('\n')[0].trim().toLowerCase();
+    (s ?? '').split('\n')[0].replace(/[\u2018\u2019\u00b4`]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
 
-  const canonicalWeaponKey = (name) =>
-    normName(stripEdition((name ?? '').split('\n')[0].trim()));
-
-  /** Strip edition suffixes like "(Adept)" or "(Timelost)" from a weapon name. */
-  const stripEdition = (name) =>
-    name.replace(/\s*\([^)]+\)\s*$/, '').trim();
+  /**
+   * Name key used to match DIM's item name with the sheet. Only cosmetic editions are
+   * ignored: "Drang (Baroque)" is a different weapon from "Drang", but
+   * "Drang (Adept)" is just a Drang.
+   */
+  const nameKey = (name) =>
+    normName(name).replace(/(\s*\((?:adept|timelost|harrowed|holofoil)\))+$/, '');
 
   const normFrame = (raw) => {
     if (!raw) return '';
@@ -284,176 +340,148 @@
   };
 
   /**
-   * Normalize an archetype/frame name for comparison against the Archetypes sheet:
-   * - keep only the first line (the sheet sometimes has an irrelevant 2nd line,
-   *   e.g. "High-Impact\nHeavy Bolts" or "Adaptive\nPack Hunter")
-   * - strip bracketed/parenthetical suffixes, e.g. "Disruption Weapon [Shield-Piercing]"
-   * - strip filler words DIM/the sheet append inconsistently: "frame", "heat",
-   *   "weapon", "glaive", "sword" (e.g. "Dynamic Heat Weapon" -> "Dynamic",
-   *   "Wave Sword Frame" -> "Wave", "Aggressive Glaive" -> "Aggressive")
-   * - normalize hyphens to spaces so "Rapid-Fire" and "Rapid Fire" match
-   * - collapse whitespace, trim, lowercase
-   * e.g. "Lightweight Frame" -> "lightweight", "High-Impact\nHeavy Bolts" -> "high impact"
+   * Normalize an archetype/frame name for comparison against the sheet:
+   * first line only, no [bracketed]/(parenthetical) suffixes, no filler words DIM and
+   * the sheet add inconsistently ("frame", "heat", "weapon", "glaive", "sword"),
+   * hyphens as spaces, lowercase. e.g. "Lightweight Frame" -> "lightweight",
+   * "High-Impact\nHeavy Bolts" -> "high impact".
    */
   const normFrameName = (s) => {
     let v = (s ?? '').split('\n')[0] ?? '';
-    v = v.replace(/\[[^\]]*\]/g, ' ');
-    v = v.replace(/\([^)]*\)/g, ' ');
-    v = v.replace(/\b(frame|heat|weapon|glaive|sword)\b/gi, ' ');
-    v = v.replace(/-/g, ' ');
+    v = v.replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ');
+    v = v.replace(/\b(frame|heat|weapon|glaive|sword)\b/gi, ' ').replace(/-/g, ' ');
     return v.replace(/\s+/g, ' ').trim().toLowerCase();
   };
 
-  /**
-   * Get a column value by trying multiple possible column name variants.
-   * Handles sheets where headers differ (e.g. "Perk 1" vs "PERKS Perk 1").
-   * @param {string[]} row
-   * @param {Record<string,number>} idx
-   * @param {...string} keys
-   * @returns {string}
-   */
-  const getCol = (row, idx, ...keys) => {
-    for (const k of keys) {
-      if (idx[k] !== undefined) return (row[idx[k]] ?? '').trim();
-    }
-    return '';
+  /** Weapon tabs call DIM's "Rapid-Fire Frame" simply "Rapid" ("Rapid Slug" for slugs). */
+  const frameKey = (s) => normFrameName(s).replace(/\brapid fire\b/g, 'rapid');
+
+  const energyMatches = (sheetEnergy, energy) =>
+    !!sheetEnergy && !!energy && sheetEnergy.toLowerCase() === energy.toLowerCase();
+
+  const frameMatches = (sheetFrame, frame) => {
+    const a = frameKey(sheetFrame);
+    return !!a && a === frameKey(frame);
   };
 
-  /** Rank as a number; Infinity when the cell is blank. */
-  const getRowRank = (row, idx) => {
-    const s = (row[idx['\#']] ?? '').trim();
-    return s ? Number(s) : Infinity;
-  };
-
-  /**
-   * Score a row by how many of the key perk/analysis fields are filled.
-   * Used as a tiebreaker when ranks are equal.
-   */
-  const getRowEssentialScore = (row, idx) => {
-    return [
-      getCol(row, idx, 'Perk 1', 'PERKS Perk 1'),
-      (row[idx['Perk 2']] ?? '').trim(),
-      (row[idx['Origin Trait']] ?? '').trim(),
-      (row[idx['ANALYSIS Notes']] ?? '').trim(),
-      (row[idx['Tier']] ?? '').trim(),
-    ].filter(Boolean).length;
-  };
-
-  /**
-   * Returns true if candidateRow should replace currentRow.
-   * Primary: more essential fields filled. Secondary: lower rank number.
-   * @param {string[]} candidateRow
-   * @param {Record<string,number>} candidateIdx
-   * @param {string[]} currentRow
-   * @param {Record<string,number>} currentIdx
-   */
-  const isBetterRow = (candidateRow, candidateIdx, currentRow, currentIdx) => {
-    const cs = getRowEssentialScore(candidateRow, candidateIdx);
-    const es = getRowEssentialScore(currentRow, currentIdx);
-    if (cs !== es) return cs > es;
-    return getRowRank(candidateRow, candidateIdx) < getRowRank(currentRow, currentIdx);
+  /** @returns {object} */
+  const rowToWeapon = (row, idx) => {
+    const g = (...names) => getCol(row, idx, ...names);
+    const [base, ...extra] = g('Name').split('\n');
+    // Extra name lines mark an edition: "BRAVE version", "RotN version", "Pantheon version".
+    const tag = extra.join(' ').replace(/\bversion\b/i, '').replace(/\s+/g, ' ').trim();
+    const origin = g('Origin Trait');
+    // The origin trait decides the edition (some editions aren't tagged in the name);
+    // the tag is the fallback (Cold Comfort's RotN row lists a non-RotN origin).
+    const originLines = origin.split('\n').map((o) => o.trim().toLowerCase());
+    const edition = (EDITIONS.find((e) => originLines.includes(e.trait.toLowerCase()))
+      ?? EDITIONS.find((e) => e.tag.toLowerCase() === tag.toLowerCase()))?.tag ?? '';
+    const name = base.trim();
+    return {
+      name,
+      edition,
+      tag: edition || tag,
+      displayName: edition || tag ? `${name} (${edition || tag})` : name,
+      energy: g('Energy', 'INFO Energy'),
+      frame: g('Frame').split('\n')[0],
+      barrel: g('PERKS Barrel', 'Barrel'),
+      mag: g('Mag'),
+      perk1: g('Perk 1', 'PERKS Perk 1'),
+      perk2: g('Perk 2'),
+      origin,
+      masterwork: g('MW'),
+      notes: g('ANALYSIS Notes'),
+      rank: g('#'),
+      tier: g('Tier'),
+    };
   };
 
   /**
-   * Deduplicate rows within a sheet by base weapon name, merging complementary entries.
-   * Rows are sorted by rank (ascending, unranked last), then fields are filled in from
-   * subsequent rows wherever the base row has an empty cell. This handles the common
-   * pattern where one entry has rank/tier and another has the actual perk data.
-   * Sheets without a "Name" column (e.g. Archetypes) are returned unchanged.
-   * @param {string[][]} rows
-   * @returns {string[][]}
+   * Pick the sheet entry the popup is showing when a name has several (editions): same
+   * edition first (the standard one when the popup's edition is unknown), then element +
+   * frame, then rank.
    */
-  const preprocessRows = (rows) => {
-    if (!rows || rows.length < 2) return rows;
-    const idx = buildIdx(rows);
-    const ni = idx['Name'];
-    if (ni === undefined) return rows;
-
-    const groups = new Map();
-    for (const row of rows.slice(1)) {
-      const rawName = (row[ni] ?? '').trim();
-      if (!rawName) continue;
-      const key = canonicalWeaponKey(rawName);
-      if (!key) continue;
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(row);
-    }
-
-    const merged = [];
-    for (const group of groups.values()) {
-      // Put ranked rows first so rank/tier come from the canonical entry
-      const sorted = [...group].sort((a, b) => getRowRank(a, idx) - getRowRank(b, idx));
-      const base = [...sorted[0]];
-      for (let i = 1; i < sorted.length; i++) {
-        const other = sorted[i];
-        const len = Math.max(base.length, other.length);
-        for (let col = 0; col < len; col++) {
-          if (!(base[col] ?? '').trim() && (other[col] ?? '').trim()) {
-            base[col] = other[col];
-          }
-        }
-      }
-      merged.push(base);
-    }
-
-    return [rows[0], ...merged];
+  const pickVariant = (candidates, idx, info) => {
+    const wanted = info.edition ?? '';
+    const score = (row) => {
+      const w = rowToWeapon(row, idx);
+      return [
+        w.edition === wanted ? 1 : 0,
+        energyMatches(w.energy, info.energy) + frameMatches(w.frame, info.frameRaw),
+        -(Number(w.rank) || 1e9),
+      ];
+    };
+    const scored = candidates.map((row) => [row, score(row)]);
+    scored.sort(([, a], [, b]) => {
+      const i = a.findIndex((v, k) => v !== b[k]);
+      return i < 0 ? 0 : b[i] - a[i];
+    });
+    return scored[0][0];
   };
 
-  const getSheet = async (tab) => {
-    if (pendingSheets.has(tab)) return pendingSheets.get(tab);
-
-    const load = (async () => {
-      try {
-        if (memCache.has(tab)) return memCache.get(tab);
-        const dk = `aegis_data_${tab}`, tk = `aegis_ts_${tab}`;
-        const stored = GM_getValue(dk, null);
-        if (stored && Date.now() - GM_getValue(tk, 0) < CACHE_TTL) {
-          const rows = JSON.parse(stored);
-          memCache.set(tab, rows);
-          return rows;
-        }
-        const rawRows = await fetchSheet(tab);
-        const rows = preprocessRows(rawRows);
-        GM_setValue(dk, JSON.stringify(rows));
-        GM_setValue(tk, Date.now());
-        memCache.set(tab, rows);
-        return rows;
-      } catch (error) {
-        logError(`Failed to load ${tab} sheet`, error);
-        throw error;
-      }
-    })();
-    pendingSheets.set(tab, load);
-    load.then(
-      () => pendingSheets.delete(tab),
-      () => pendingSheets.delete(tab),
+  /**
+   * Find the weapon in whichever tab lists it. Returns the sheet entry matching the
+   * popup, the other editions of the same name, and every frame name the sheet uses.
+   * @param {object} info - popup data from extractWeaponInfo
+   * @param {() => boolean} stale
+   */
+  const findWeapon = async (info, stale) => {
+    const results = await Promise.allSettled(ALL_TABS.map(getSheet));
+    if (stale()) return null;
+    const tabs = results.flatMap((r, i) => {
+      if (r.status !== 'fulfilled') return [];
+      const idx = buildIdx(r.value);
+      return idx.Name === undefined ? [] : [{ tab: ALL_TABS[i], rows: r.value, idx }];
+    });
+    const frameVocab = new Set(
+      tabs.flatMap((t) => t.rows.slice(1).map((r) => frameKey(getCol(r, t.idx, 'Frame'))).filter(Boolean))
     );
-    return load;
+    const target = nameKey(info.name);
+    for (const { tab, rows, idx } of tabs) {
+      const candidates = rows.slice(1).filter((r) => nameKey(getCol(r, idx, 'Name')) === target);
+      if (!candidates.length) continue;
+      const row = pickVariant(candidates, idx, info);
+      return { tab, rows, idx, row, others: candidates.filter((c) => c !== row), frameVocab };
+    }
+    return null;
   };
 
   /**
-   * Find a data row matching the weapon name, also trying without edition suffix.
-   * @param {string[][]} rows
-   * @param {string} name
-   * @returns {string[]|null}
+   * Best-ranked weapons sharing the popup's element, frame, or both. Queried with what
+   * DIM shows (not the sheet row's values, which can describe another version).
+   * @param {{ energy: string|null, frame: string|null }} query
    */
-  const findRow = (rows, name) => {
-    if (!rows || rows.length < 2) return null;
-    const idx = buildIdx(rows);
-    const ni = idx['Name'];
-    if (ni === undefined) return null;
-    const target = canonicalWeaponKey(name);
-    const matches = rows.slice(1).filter((r) => canonicalWeaponKey(r[ni]) === target);
-    if (!matches.length) return null;
-    return matches.reduce((best, row) =>
-      isBetterRow(row, idx, best, idx) ? row : best
-    );
+  const findSuperiors = (rows, idx, query) => {
+    const all = rows.slice(1)
+      .filter((r) => getCol(r, idx, 'Name'))
+      .map((r) => rowToWeapon(r, idx))
+      .filter((w) => /^\d+$/.test(w.rank))
+      .sort((a, b) => Number(a.rank) - Number(b.rank));
+    const byE = (w) => energyMatches(w.energy, query.energy);
+    const byF = (w) => frameMatches(w.frame, query.frame);
+    return {
+      byEnergy: all.find(byE),
+      byFrame: all.find(byF),
+      byBoth: all.find((w) => byE(w) && byF(w)),
+    };
+  };
+
+  /**
+   * True when the sheet entry is a different version of the weapon than the popup: another
+   * edition (when the popup's is known), another element, or another frame (only counted when
+   * DIM's frame is one the sheet knows, and "High-Impact" vs "High-Impact Longbow" style
+   * prefixes are tolerated, so naming differences never hide data).
+   */
+  const versionConflict = (weapon, info, frameVocab) => {
+    if (info.edition != null && weapon.edition !== info.edition) return true;
+    if (weapon.energy && info.energy && !energyMatches(weapon.energy, info.energy)) return true;
+    const a = frameKey(weapon.frame), b = frameKey(info.frameRaw);
+    return !!a && !!b && a !== b && frameVocab.has(b)
+      && !a.startsWith(`${b} `) && !b.startsWith(`${a} `);
   };
 
   /**
    * Find the Archetypes sheet row matching both weapon type and frame archetype.
-   * Weapon type is compared lowercase/trimmed; frame is compared with the word
-   * "frame" stripped, newlines collapsed to spaces, then lowercase/trimmed.
    * @param {string[][]} rows
    * @param {Record<string,number>} idx
    * @param {string} weaponType
@@ -461,8 +489,7 @@
    * @returns {string[]|null}
    */
   const findArchetypeRow = (rows, idx, weaponType, frameName) => {
-    if (!rows || rows.length < 2) return null;
-    const wi = idx['Weapon'], fi = idx['Frame'];
+    const wi = idx.Weapon, fi = idx.Frame;
     if (wi === undefined || fi === undefined) return null;
     const targetWeapon = normWeaponType(weaponType);
     const targetFrame = normFrameName(frameName);
@@ -472,126 +499,64 @@
     ) ?? null;
   };
 
+  // ---------------------------------------------------------------------------
+  // Popup DOM extraction
+  // ---------------------------------------------------------------------------
+
+  const perksButton = (popup) => popup.querySelector('button[title^="Display perks"]');
+
+  const isInjected = (el) => el.hasAttribute(AEGIS_ATTR);
+
+  /** An element's own text nodes, ignoring child elements (so injected chips don't count). */
+  const ownText = (el) =>
+    [...el.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent).join('').trim();
+
   /**
-   * @param {string[]} row
-   * @param {Record<string,number>} idx
-   * @returns {object}
+   * Text divs of the intrinsic frame row: [name, "600 rpm / 21 impact", ...]. Elements this
+   * script injected are ignored, so the result is the same before and after injection.
    */
-  const rowToWeapon = (row, idx) => {
-    const g = (k) => (row[idx[k]] ?? '').trim();
-    return {
-      name: g('Name').split('\n')[0].trim(),
-      energy: g('Energy'),
-      frame: g('Frame'),
-      barrel: getCol(row, idx, 'PERKS Barrel', 'Barrel'),
-      mag: g('Mag'),
-      perk1: getCol(row, idx, 'Perk 1', 'PERKS Perk 1'),
-      perk2: g('Perk 2'),
-      origin: g('Origin Trait'),
-      notes: g('ANALYSIS Notes'),
-      rank: g('\#'),
-      tier: g('Tier'),
-    };
+  const frameLeaves = (popup) => {
+    const frameRow = perksButton(popup)?.parentElement?.previousElementSibling;
+    const textDiv = frameRow && [...frameRow.children].find(
+      (c) => !c.querySelector('.item-img') && !c.querySelector('img')
+    );
+    return textDiv
+      ? [...textDiv.querySelectorAll('div')].filter(
+        (d) => !isInjected(d) && [...d.children].every(isInjected) && ownText(d)
+      )
+      : [];
   };
 
   /**
-   * Find the best weapons (lowest rank) sharing energy type, frame archetype, or both.
-   * @param {string[][]} rows
-   * @param {{ energy: string, frame: string }} current
+   * Edition ("BRAVE" / "RotN" / "Pantheon", '' for standard) from the origin trait icons in
+   * the perk sockets, or null when no perk icons are rendered (edition unknown). Icons are
+   * used because they're the same in list and grid view and in every DIM language.
    */
-  const findSuperiors = (rows, current) => {
-    const idx = buildIdx(rows);
-    const all = rows.slice(1)
-      .filter((r) => r[idx['Name']]?.trim())
-      .map((r) => rowToWeapon(r, idx))
-      .sort((a, b) => Number(a.rank) - Number(b.rank));
-    return {
-      byEnergy: all.find((w) => w.energy === current.energy),
-      byFrame: all.find((w) => w.frame === current.frame),
-      byBoth: all.find((w) => w.energy === current.energy && w.frame === current.frame),
-    };
+  const extractEdition = (popup) => {
+    const icons = [...(perksButton(popup)?.parentElement?.querySelectorAll('image') ?? [])]
+      .map((img) => (img.getAttribute('href') ?? '').match(/([0-9a-f]{32})\.\w+$/)?.[1]);
+    if (!icons.length) return null;
+    return EDITIONS.find((e) => icons.includes(e.icon))?.tag ?? '';
   };
 
   /**
-   * Fetch all sheet tabs in parallel and return the best match across all tabs.
-   * Handles weapons that appear in multiple tabs (e.g. High Albedo in Sidearms + Rocket Sidearms).
-   * @param {string} name
-   * @param {() => boolean} stale
-   * @returns {Promise<{rows: string[][], row: string[], tab: string}|null>}
-   */
-  const findWeapon = async (name, stale) => {
-    const results = await Promise.allSettled(ALL_TABS.map(getSheet));
-    if (stale()) return null;
-    let best = null;
-    for (let i = 0; i < ALL_TABS.length; i++) {
-      if (results[i].status !== 'fulfilled') continue;
-      const rows = results[i].value;
-      const row = findRow(rows, name);
-      if (!row) continue;
-      const idx = buildIdx(rows);
-      if (!best || isBetterRow(row, idx, best.row, buildIdx(best.rows))) {
-        best = { rows, row, tab: ALL_TABS[i] };
-      }
-    }
-    return best;
-  };
-
-  /**
-   * Extract the weapon name, energy type, and frame archetype from the popup DOM.
+   * Weapon name, element, frame and edition from the popup. `frame` is the display label
+   * ("Rapid"); `frameRaw` is DIM's text ("Rapid-Fire Frame").
    * @param {Element} popup
-   * @returns {{ name: string, energy: string|null, frame: string|null }|null}
    */
   const extractWeaponInfo = (popup) => {
     const name = popup.querySelector('h1 span')?.textContent?.trim();
     if (!name) return null;
-
-    let energy = null;
-    for (const e of ENERGY_TYPES) {
-      if (popup.querySelector(`[title="${e}"]`)) { energy = e; break; }
-    }
-
-    let frame = null;
-    const perksBtn = popup.querySelector('button[title^="Display perks"]');
-    const frameRow = perksBtn?.parentElement?.previousElementSibling;
-    if (frameRow) {
-      const textDiv = [...frameRow.children].find(
-        (c) => !c.querySelector('.item-img') && !c.querySelector('img')
-      );
-      if (textDiv) {
-        const leaf = [...textDiv.querySelectorAll('div')].find(
-          (d) => !d.children.length && d.textContent.trim()
-        );
-        frame = normFrame(leaf?.textContent.trim() ?? textDiv.textContent.trim());
-      }
-    }
-
-    return { name, energy, frame };
+    const energy = ENERGY_TYPES.find((e) => popup.querySelector(`[title="${e}"]`)) ?? null;
+    const frameLeaf = frameLeaves(popup)[0];
+    const frameRaw = frameLeaf ? ownText(frameLeaf) : null;
+    return { name, energy, frame: frameRaw && normFrame(frameRaw), frameRaw, edition: extractEdition(popup) };
   };
 
   /**
-   * Build the set of normalized weapon-type keys present in the Archetypes
-   * sheet's "Weapon" column. Used to recognize the item's type label in the
-   * popup DOM without relying on DIM's now-hashed class names.
-   * @param {string[][]} rows
-   * @param {Record<string,number>} idx
-   * @returns {Set<string>}
-   */
-  const buildWeaponTypeKeys = (rows, idx) => {
-    const wi = idx['Weapon'];
-    if (wi === undefined) return new Set();
-    return new Set(
-      rows.slice(1)
-        .map((r) => normWeaponType(r[wi]))
-        .filter(Boolean)
-    );
-  };
-
-  /**
-   * Find the item's weapon-type label (e.g. "Auto Rifle") among the popup's
-   * leaf elements by matching its normalized text against the sheet's types.
-   * @param {Element} popup
-   * @param {Set<string>} weaponTypeKeys
-   * @returns {string|null}
+   * Find the item's weapon-type label (e.g. "Auto Rifle") among the popup's leaf
+   * elements by matching its normalized text against the Archetypes sheet's types
+   * (DIM's class names are hashed, so we match on text instead).
    */
   const findWeaponTypeLabel = (popup, weaponTypeKeys) => {
     for (const el of popup.querySelectorAll('div, span')) {
@@ -603,86 +568,50 @@
   };
 
   /**
-   * Extract the weapon type label and archetype/frame name+element used to
-   * look up the Archetypes sheet (Weapon + Frame columns).
-   *
-   * DIM now hashes its CSS module class names, so the previous `itemType` /
-   * `ArchetypeSocket-m_name` selectors no longer match. Instead we:
-   * - locate the frame row via the "Display perks" button's previous sibling
-   *   (the same navigation extractWeaponInfo already uses successfully);
-   * - take the first leaf div as the archetype name ("Adaptive Frame") and the
-   *   second as the "600 rpm / 21 impact" style stats line;
-   * - find the weapon type by matching leaf text against the sheet's values.
+   * Weapon type label and archetype name/stats elements used to look up and decorate
+   * the Archetypes sheet entry (Weapon + Frame columns).
    * @param {Element} popup
    * @param {Set<string>} weaponTypeKeys - normalized weapon types from the sheet
-   * @returns {{ weaponType: string, frameName: string, nameEl: Element, statsEl: Element|null }|null}
    */
   const extractArchetypeInfo = (popup, weaponTypeKeys) => {
-    const perksBtn = popup.querySelector('button[title^="Display perks"]');
-    const frameRow = perksBtn?.parentElement?.previousElementSibling;
-    if (!frameRow) return null;
-
-    const textDiv = [...frameRow.children].find(
-      (c) => !c.querySelector('.item-img') && !c.querySelector('img')
-    );
-    if (!textDiv) return null;
-
-    const leaves = [...textDiv.querySelectorAll('div')].filter(
-      (d) => !d.children.length && d.textContent.trim()
-    );
-    const nameEl = leaves[0];
-    if (!nameEl) return null;
-
-    const frameName = nameEl.textContent?.trim() ?? '';
-    if (!frameName) return null;
-
-    const weaponType = findWeaponTypeLabel(popup, weaponTypeKeys);
-    if (!weaponType) return null;
-
-    return { weaponType, frameName, nameEl, statsEl: leaves[1] ?? null };
+    const [nameEl, statsEl = null] = frameLeaves(popup);
+    const frameName = nameEl && ownText(nameEl);
+    const weaponType = frameName && findWeaponTypeLabel(popup, weaponTypeKeys);
+    return weaponType ? { weaponType, frameName, nameEl, statsEl } : null;
   };
 
-  /**
-   * Returns true when the Overview tab is active, or there are no tabs.
-   * @param {Element} popup
-   */
+  /** True when the Overview tab is active, or there are no tabs. */
   const isOverviewActive = (popup) => {
     const activeTab = popup.querySelector('[role="tab"][aria-selected="true"]');
     return activeTab ? (activeTab.textContent?.includes('Overview') ?? false) : true;
   };
 
+  // ---------------------------------------------------------------------------
+  // Injection
+  // ---------------------------------------------------------------------------
+
   const makeEl = (tag, props = {}) => Object.assign(document.createElement(tag), props);
 
-  /**
-   * Create a top-level injected element marked with the aegis cleanup attribute.
-   * @param {string} tag
-   * @param {string} [className]
-   */
+  /** Create a top-level injected element marked with the aegis cleanup attribute. */
   const aegisEl = (tag, className = '') => {
-    const el = document.createElement(tag);
+    const el = makeEl(tag, { className });
     el.setAttribute(AEGIS_ATTR, '1');
-    if (className) el.className = className;
     return el;
   };
 
-  const sectionBox = (title, sectionKey = title) => {
+  const noteEl = (text) => makeEl('div', { className: 'aegis-version-note', textContent: text });
+
+  const sectionBox = (title, sectionKey) => {
     const box = aegisEl('details', 'aegis-section');
     const stateKey = `${SECTION_STATE_PREFIX}${sectionKey}`;
-    
-    // Default sections to open unless user collapsed them before.
+    // Open unless the user collapsed it before.
     box.open = GM_getValue(stateKey, true);
-    box.addEventListener('toggle', () => {
-      GM_setValue(stateKey, box.open);
-    });
-    
+    box.addEventListener('toggle', () => GM_setValue(stateKey, box.open));
     box.appendChild(makeEl('summary', { className: 'aegis-section-header', textContent: title }));
     return box;
   };
 
-  /**
-   * Update DIM's filter input in a React-compatible way.
-   * @param {string} query
-   */
+  /** Update DIM's filter input in a React-compatible way. */
   const setSearch = (query) => {
     const input = document.querySelector('input[name="filter"]');
     if (!input) return;
@@ -694,20 +623,12 @@
     input.focus();
   };
 
-  /**
-   * Render a newline-separated perk string as individually clickable spans.
-   * Each span fires exactperk:"<name>" in the DIM search bar on click.
-   * @param {string} raw
-   * @returns {DocumentFragment}
-   */
+  /** Render a newline-separated perk string as clickable spans (exactperk:"<name>"). */
   const renderPerkSpans = (raw) => {
-    const perks = (raw ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
     const frag = document.createDocumentFragment();
-    perks.forEach((perk, i) => {
+    raw.split('\n').map((s) => s.trim()).filter(Boolean).forEach((perk, i) => {
       if (i > 0) frag.appendChild(document.createTextNode(' / '));
-      const span = document.createElement('span');
-      span.textContent = perk;
-      span.className = 'aegis-clickable';
+      const span = makeEl('span', { textContent: perk, className: 'aegis-clickable' });
       span.addEventListener('click', (e) => {
         e.stopPropagation();
         setSearch(`exactperk:"${perk}"`);
@@ -717,30 +638,19 @@
     return frag;
   };
 
-  /**
-   * Inject tier and rank badges after the ammo icon in the weapon-type row.
-   * @param {Element} popup
-   * @param {{ tier: string, rank: string }} weapon
-   */
+  /** Tier and rank badges after the ammo icon in the weapon-type row. */
   const injectBadges = (popup, weapon) => {
-    const hdrBtn = popup.querySelector('h1')?.closest('button');
-    const ammoIcon = hdrBtn?.querySelector('img[src^="data:image/svg+xml"]');
+    const ammoIcon = popup.querySelector('h1')?.closest('button')?.querySelector('img[src^="data:image/svg+xml"]');
     if (!ammoIcon) return;
-
     const wrap = aegisEl('span', 'aegis-badges');
     wrap.appendChild(makeEl('span', { className: 'aegis-badge aegis-badge-tier', textContent: `${weapon.tier}-tier` }));
     wrap.appendChild(makeEl('span', { className: 'aegis-badge aegis-badge-rank', textContent: `#${weapon.rank}` }));
     ammoIcon.after(wrap);
   };
 
-  /**
-   * Inject the Aegis analysis note after the masterwork/crafted-weapon progress row.
-   * @param {Element} popup
-   * @param {{ notes: string }} weapon
-   */
+  /** Aegis analysis note after the masterwork/crafted-weapon progress row. */
   const injectNote = (popup, weapon) => {
-    if (!weapon.notes) return;
-    const anchor = popup.querySelector('[role="tabpanel"] > div:first-child');
+    const anchor = weapon.notes && popup.querySelector('[role="tabpanel"] > div:first-child');
     if (!anchor) return;
     const div = aegisEl('div', 'aegis-note');
     div.appendChild(makeEl('strong', { textContent: 'Aegis: ' }));
@@ -749,85 +659,101 @@
   };
 
   /**
-   * Inject the recommended-perks and best-in-category sections after the perk sockets.
-   * @param {Element} popup
-   * @param {object} weapon
+   * Recommended-perks (or, for a version the sheet doesn't rank, a notice) and
+   * best-in-category sections after the perk sockets.
+   * @param {object} weapon - sheet entry for this weapon
    * @param {{ byEnergy?: object, byFrame?: object, byBoth?: object }} sup
-   * @param {string} tab - Aegis sheet tab name used as category label
-   * @param {string|null} energy
-   * @param {string|null} frame
+   * @param {string} tab - sheet tab, used as the category label
+   * @param {{ energy: string|null, frame: string|null }} info - popup data (labels)
+   * @param {{ hide: boolean, others: object[] }} opts - hide: sheet entry is another
+   *   version; others: other editions of the same weapon name
    */
-  const injectPerksAndSuperiors = (popup, weapon, sup, tab, energy, frame) => {
-    const perksBtn = popup.querySelector('button[title^="Display perks"]');
-    const perksSection = perksBtn?.parentElement;
+  const injectPerksAndSuperiors = (popup, weapon, sup, tab, info, { hide, others }) => {
+    const perksSection = perksButton(popup)?.parentElement;
     if (!perksSection) return;
 
-    const perksBox = sectionBox('Aegis Recommended Perks', 'recommended_perks');
-    for (const [label, raw] of [
-      ['Barrel', weapon.barrel],
-      ['Mag', weapon.mag],
-      ['Perk 1', weapon.perk1],
-      ['Perk 2', weapon.perk2],
-      ['Origin', weapon.origin],
-    ]) {
-      const perks = (raw ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
-      if (!perks.length) continue;
-      const row = makeEl('div', { className: 'aegis-row' });
-      const lbl = makeEl('span', { className: 'aegis-label', textContent: label });
-      lbl.style.width = '48px';
-      const val = makeEl('span');
-      val.style.cssText = 'flex:1; overflow-wrap:break-word;';
-      val.appendChild(renderPerkSpans(raw));
-      row.appendChild(lbl);
-      row.appendChild(val);
-      perksBox.appendChild(row);
+    let box;
+    if (hide) {
+      const editionDiffers = info.edition != null && weapon.edition !== info.edition;
+      const variant = (edition, energy, frame) =>
+        [editionDiffers && (edition || 'standard'), energy, frame].filter(Boolean).join(' / ');
+      const sheetVariant = variant(weapon.edition, weapon.energy, normFrame(weapon.frame));
+      const popupVariant = variant(info.edition, info.energy, info.frame);
+      box = sectionBox('Aegis', 'version_notice');
+      box.appendChild(noteEl(
+        `Aegis only ranks the ${sheetVariant} version of this weapon (${weapon.tier}-tier #${weapon.rank}), not this ${popupVariant} one.`
+      ));
+    } else {
+      box = sectionBox('Aegis Recommended Perks', 'recommended_perks');
+      for (const [label, raw, clickable] of [
+        ['Barrel', weapon.barrel, true],
+        ['Mag', weapon.mag, true],
+        ['Perk 1', weapon.perk1, true],
+        ['Perk 2', weapon.perk2, true],
+        ['Origin', weapon.origin, true],
+        ['Masterwork', weapon.masterwork, false],
+      ]) {
+        if (!raw) continue;
+        const row = makeEl('div', { className: 'aegis-row' });
+        const lbl = makeEl('span', { className: 'aegis-label', textContent: label });
+        lbl.style.width = '64px';
+        const val = makeEl('span');
+        val.style.cssText = 'flex:1; overflow-wrap:break-word;';
+        if (clickable) val.appendChild(renderPerkSpans(raw));
+        else val.textContent = raw.split('\n').map((s) => s.trim()).filter(Boolean).join(' / ');
+        row.append(lbl, val);
+        box.appendChild(row);
+      }
+      if (others.length && info.edition == null) {
+        // Several editions share this name and the popup showed no perk icons to tell them apart.
+        const label = (w) => `${w.tag ? `${w.tag} version` : 'standard version'} (${w.tier}-tier #${w.rank})`;
+        box.appendChild(noteEl(
+          `Aegis lists ${others.length + 1} versions of this weapon. Showing: ${label(weapon)}. Other: ${others.map(label).join(', ')}.`
+        ));
+      }
     }
 
     const supBox = sectionBox(`Best in ${tab}`, 'best_in');
+    let entries = 0;
     const addSupEntry = (labelText, w) => {
       if (!w) return;
-      const isSelf = normName(w.name) === normName(weapon.name);
+      entries++;
       const row = makeEl('div', { className: 'aegis-sup-row' });
       const left = makeEl('span', { className: 'aegis-sup-left' });
       left.appendChild(makeEl('span', { className: 'aegis-sup-label', textContent: labelText }));
+      const isSelf = w.displayName === weapon.displayName;
       const nameEl = makeEl('span', {
         className: `aegis-sup-name aegis-clickable${isSelf ? ' aegis-highlight' : ''}`,
-        textContent: w.name,
+        textContent: w.displayName,
       });
       nameEl.addEventListener('click', (e) => {
         e.stopPropagation();
         setSearch(`exactname:"${w.name}"`);
       });
       left.appendChild(nameEl);
-      row.appendChild(left);
-      row.appendChild(makeEl('span', { className: 'aegis-muted', textContent: `${w.tier} #${w.rank}` }));
+      row.append(left, makeEl('span', { className: 'aegis-muted', textContent: `${w.tier} #${w.rank}` }));
       supBox.appendChild(row);
     };
+    if (info.energy) addSupEntry(info.energy, sup.byEnergy);
+    if (info.frame) addSupEntry(info.frame, sup.byFrame);
+    if (info.energy && info.frame) addSupEntry(`${info.energy}/${info.frame}`, sup.byBoth);
 
-    if (energy) addSupEntry(energy, sup.byEnergy);
-    if (frame) addSupEntry(frame, sup.byFrame);
-    if (energy && frame) addSupEntry(`${energy}/${frame}`, sup.byBoth);
-
-    perksSection.after(perksBox);
-    if (supBox.children.length > 1) perksBox.after(supBox);
+    perksSection.after(box);
+    if (entries) box.after(supBox);
   };
 
   /**
-   * Inject the archetype tier chip next to the archetype/frame name, and replace
-   * the rpm/impact stats line with the Aegis analysis notes for that archetype.
-   * @param {{ nameEl: Element, statsEl: Element|null }} archInfo
-   * @param {string[]} row - Matched Archetypes sheet row
-   * @param {Record<string,number>} idx - Archetypes sheet column index
+   * Archetype tier chip next to the archetype/frame name, and the Aegis analysis notes
+   * in place of the rpm/impact stats line.
    */
   const injectArchetypeOverlay = (archInfo, row, idx) => {
     const { nameEl } = archInfo;
-    const tier = (row[idx['Tier']] ?? '').trim();
-    const notes = (row[idx['ANALYSIS Notes']] ?? '').trim();
+    const tier = getCol(row, idx, 'Tier');
+    const notes = getCol(row, idx, 'ANALYSIS Notes');
 
     if (tier) {
-      // A zero-size, zero-line-height anchor holds the actual badge out of
-      // flow via absolute positioning, so it sits right after the name text
-      // (same size/alignment/position as before) without growing the line box.
+      // A zero-size anchor holds the badge out of flow via absolute positioning, so it
+      // sits right after the name text without growing the line box.
       const anchor = aegisEl('span', 'aegis-archetype-anchor');
       const chipWrap = makeEl('span', { className: 'aegis-archetype-badge-wrap' });
       chipWrap.appendChild(makeEl('span', { className: 'aegis-badge aegis-badge-tier', textContent: `${tier}-tier` }));
@@ -838,33 +764,22 @@
 
     const infoContainer = nameEl.parentElement;
     if (!infoContainer) return;
-
-    // Remove the existing "600 rpm / 21 impact" style stats line, if present
     archInfo.statsEl?.remove();
-
     if (notes) {
-      const noteEl = aegisEl('div', 'aegis-archetype-note');
-      noteEl.textContent = notes;
-      infoContainer.appendChild(noteEl);
+      const el = aegisEl('div', 'aegis-archetype-note');
+      el.textContent = notes;
+      infoContainer.appendChild(el);
     }
   };
 
-  /**
-   * Translate the tabpanel container up if the popup extends below the viewport.
-   * Resets any previous transform before measuring so calculations are accurate.
-   * @param {Element} popup
-   */
+  /** Translate the tabpanel container up if the popup extends below the viewport. */
   const adjustPopupPosition = (popup) => {
-    const tabpanel = popup.querySelector('[role="tabpanel"]');
-    if (!tabpanel) return;
-    const container = tabpanel.parentNode;
+    const container = popup.querySelector('[role="tabpanel"]')?.parentNode;
     if (!(container instanceof HTMLElement)) return;
     container.style.transform = '';
     requestAnimationFrame(() => {
       const overflow = popup.getBoundingClientRect().bottom - window.innerHeight;
-      if (overflow > 0) {
-        container.style.transform = `translateY(-${overflow}px)`;
-      }
+      if (overflow > 0) container.style.transform = `translateY(-${overflow}px)`;
     });
   };
 
@@ -873,7 +788,6 @@
   /**
    * Fetch Aegis data for the weapon in the popup and inject overlay elements.
    * Only runs when the Overview tab is active.
-   * @param {Element} popup
    */
   const processPopup = async (popup) => {
     const tid = (triggerMap.get(popup) ?? 0) + 1;
@@ -881,40 +795,40 @@
     const stale = () => triggerMap.get(popup) !== tid;
 
     popup.querySelectorAll(`[${AEGIS_ATTR}]`).forEach((el) => el.remove());
-    // Reset any position transform from a previous injection
-    const prevTabpanel = popup.querySelector('[role="tabpanel"]');
-    if (prevTabpanel?.parentNode instanceof HTMLElement) {
-      prevTabpanel.parentNode.style.transform = '';
-    }
+    const prevContainer = popup.querySelector('[role="tabpanel"]')?.parentNode;
+    if (prevContainer instanceof HTMLElement) prevContainer.style.transform = '';
 
     if (!isOverviewActive(popup)) return;
 
     const info = extractWeaponInfo(popup);
 
     const [found, archRows] = await Promise.all([
-      info?.name ? findWeapon(info.name, stale) : Promise.resolve(null),
+      info ? findWeapon(info, stale) : null,
       getSheet(ARCHETYPES_TAB).catch(() => null),
     ]);
 
     if (stale() || !document.contains(popup)) return;
 
     if (found) {
-      const idx = buildIdx(found.rows);
-      const weapon = rowToWeapon(found.row, idx);
-      const sup = findSuperiors(found.rows, weapon);
-
-      injectBadges(popup, weapon);
-      injectNote(popup, weapon);
-      injectPerksAndSuperiors(popup, weapon, sup, found.tab, info.energy, info.frame);
+      const weapon = rowToWeapon(found.row, found.idx);
+      const sup = findSuperiors(found.rows, found.idx, { energy: info.energy, frame: info.frameRaw });
+      const hide = versionConflict(weapon, info, found.frameVocab);
+      if (!hide) {
+        injectBadges(popup, weapon);
+        injectNote(popup, weapon);
+      }
+      injectPerksAndSuperiors(popup, weapon, sup, found.tab, info, {
+        hide,
+        others: found.others.map((r) => rowToWeapon(r, found.idx)),
+      });
     }
 
     if (archRows) {
       const archIdx = buildIdx(archRows);
-      const archInfo = extractArchetypeInfo(popup, buildWeaponTypeKeys(archRows, archIdx));
-      if (archInfo) {
-        const archRow = findArchetypeRow(archRows, archIdx, archInfo.weaponType, archInfo.frameName);
-        if (archRow) injectArchetypeOverlay(archInfo, archRow, archIdx);
-      }
+      const weaponTypeKeys = new Set(archRows.slice(1).map((r) => normWeaponType(r[archIdx.Weapon])).filter(Boolean));
+      const archInfo = extractArchetypeInfo(popup, weaponTypeKeys);
+      const archRow = archInfo && findArchetypeRow(archRows, archIdx, archInfo.weaponType, archInfo.frameName);
+      if (archRow) injectArchetypeOverlay(archInfo, archRow, archIdx);
     }
 
     adjustPopupPosition(popup);
@@ -922,23 +836,29 @@
 
   let contentObs = null, debounceTimer = null;
 
+  /** Identity of the item shown: editions and variants of one weapon share a name. */
+  const signature = (popup) => {
+    const i = extractWeaponInfo(popup);
+    return i && [i.name, i.energy, i.frameRaw, i.edition].join('|');
+  };
+
   /**
-   * Attach a mutation observer that re-runs processPopup when the weapon changes
-   * or when the Overview tab is re-shown after a tab switch.
+   * Re-run processPopup when the shown item changes (DIM can reuse the popup element), when
+   * the popup finishes rendering, or when the Overview tab is re-shown after a tab switch.
    * @param {Element} popup
    */
   const watchPopupContent = (popup) => {
     contentObs?.disconnect();
-    let lastName = popup.querySelector('h1 span')?.textContent?.trim() ?? '';
+    let lastSig = signature(popup);
 
     contentObs = new MutationObserver(() => {
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         if (!isOverviewActive(popup)) return;
-        const cur = popup.querySelector('h1 span')?.textContent?.trim() ?? '';
-        if (!cur) return;
-        if (cur !== lastName || !popup.querySelector(`[${AEGIS_ATTR}]`)) {
-          lastName = cur;
+        const sig = signature(popup);
+        if (!sig) return;
+        if (sig !== lastSig || !popup.querySelector(`[${AEGIS_ATTR}]`)) {
+          lastSig = sig;
           processPopup(popup);
         }
       }, 150);
@@ -961,5 +881,4 @@
       }
     }
   }).observe(document.body, { childList: true, subtree: true });
-
 })();
